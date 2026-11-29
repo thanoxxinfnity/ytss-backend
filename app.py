@@ -310,6 +310,10 @@ def dbg(clients: Optional[str] = None, pot: Optional[str] = None, ck: Optional[s
     except Exception:  # noqa: BLE001
         pass
     try:
+        out["ejs"] = importlib.metadata.version("yt-dlp-ejs")
+    except Exception:  # noqa: BLE001
+        out["ejs"] = None
+    try:
         import requests as _rq
         pr = _rq.get("http://127.0.0.1:4416/ping", timeout=5)
         out["bgutil_ping"] = {"status": pr.status_code, "body": pr.text[:200]}
