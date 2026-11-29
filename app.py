@@ -79,7 +79,12 @@ def is_single_video(url: str) -> bool:
 
 def base_opts() -> dict:
     """Cookieless options. PO tokens are produced automatically by the
-    bgutil-ytdlp-pot-provider plugin (HTTP server on 127.0.0.1:4416)."""
+    bgutil-ytdlp-pot-provider plugin (HTTP server on 127.0.0.1:4416).
+
+    fetch_pot=always is REQUIRED: without it yt-dlp only fetches PO tokens
+    when the client policy marks them required, and web/mweb/tv default to
+    required=False - so requests go out tokenless and YouTube bot-checks
+    datacenter IPs (LOGIN_REQUIRED)."""
     return {
         "quiet": True,
         "no_warnings": True,
@@ -89,8 +94,11 @@ def base_opts() -> dict:
         "retries": 5,
         "fragment_retries": 5,
         "concurrent_fragment_downloads": 4,
-        "extractor_args": {"youtube": {"player_client": ["android_vr", "ios", "mweb"]}},
-        # yt-dlp needs a JS runtime to solve YouTube challenges; node is in the image.
+        "extractor_args": {"youtube": {
+            "player_client": ["tv", "web_safari", "mweb", "web"],
+            "fetch_pot": ["always"],
+        }},
+        # yt-dlp needs a JS runtime (node 22 in the image) for JS challenges
         "js_runtimes": {"node": {}},
     }
 
@@ -204,7 +212,9 @@ def dbg():
         cap = _Cap()
         opts = base_opts() | {"skip_download": True, "noplaylist": True, "logger": cap,
                               "verbose": True, "socket_timeout": 15}
-        opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        ea = dict(((base_opts().get("extractor_args") or {}).get("youtube")) or {})
+        ea["player_client"] = clients
+        opts["extractor_args"] = {"youtube": ea}
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 data = ydl.extract_info(url, download=False)
