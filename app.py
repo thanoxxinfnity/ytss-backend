@@ -162,6 +162,55 @@ def health():
     }
 
 
+class _Cap:
+    """yt-dlp logger that captures verbose output for /api/dbg."""
+    def __init__(self):
+        self.lines = []
+    def debug(self, msg): self.lines.append(str(msg)[:280])
+    def info(self, msg): self.lines.append(str(msg)[:280])
+    def warning(self, msg): self.lines.append("W: " + str(msg)[:280])
+    def error(self, msg): self.lines.append("E: " + str(msg)[:280])
+
+
+@app.get("/api/dbg")
+def dbg():
+    """TEMP diagnostics: probe several player_client configs in parallel."""
+    import importlib.metadata
+    from concurrent.futures import ThreadPoolExecutor
+
+    url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    out = {
+        "yt_dlp": yt_dlp.version.__version__,
+        "node_in_path": shutil.which("node"),
+        "pot_plugin": None,
+        "pot_provider_up": pot_provider_up(),
+        "configs": {},
+    }
+    try:
+        out["pot_plugin"] = importlib.metadata.version("bgutil-ytdlp-pot-provider")
+    except Exception:  # noqa: BLE001
+        pass
+
+    configs = [["default"], ["tv", "web_safari", "web"], ["mweb", "web"], ["ios"], ["tv_embedded"]]
+
+    def probe(clients):
+        cap = _Cap()
+        opts = base_opts() | {"skip_download": True, "noplaylist": True, "logger": cap,
+                              "verbose": True, "socket_timeout": 15}
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                data = ydl.extract_info(url, download=False)
+            return {"ok": True, "title": (data or {}).get("title"), "tail": cap.lines[-15:]}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": clean_error(e), "tail": cap.lines[-20:]}
+
+    with ThreadPoolExecutor(max_workers=len(configs)) as ex:
+        for clients, res in zip(configs, ex.map(probe, configs)):
+            out["configs"]["+".join(clients)] = res
+    return out
+
+
 @app.post("/api/info")
 def info(req: InfoReq):
     url = validate_url(req.url)
