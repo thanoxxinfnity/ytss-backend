@@ -1,11 +1,15 @@
-"""YT Stream Studio — cookieless YouTube downloader API (FastAPI + yt-dlp + FFmpeg).
+"""YT Stream Studio — YouTube downloader API (FastAPI + yt-dlp + FFmpeg).
 
 Endpoints
   GET  /api/health
-  POST /api/info      {url}                -> title / thumbnail / channel / available qualities
-  POST /api/download  {url, quality}       -> file stream (mp4 or mp3), temp files removed afterwards
+  POST /api/info            {url, cookies?}              -> metadata / playlist entries
+  POST /api/prepare         {url, quality, cookies?}     -> {token} (background job)
+  GET  /api/prepare/{token}                              -> job progress
+  GET  /api/file/{token}                                 -> finished file stream
+  POST /api/download        {url, quality, cookies?}     -> file stream (legacy, blocking)
 """
 import glob
+import json
 import logging
 import os
 import re
@@ -14,7 +18,8 @@ import socket
 import tempfile
 import threading
 import time
-from typing import Literal
+import uuid
+from typing import Literal, Optional
 from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
@@ -31,10 +36,11 @@ logging.basicConfig(level=logging.INFO)
 TMP_ROOT = os.getenv("TMP_ROOT", "/tmp")
 MAX_DURATION = int(os.getenv("MAX_DURATION_SECONDS", str(4 * 3600)))
 MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT", "2"))
+MAX_PLAYLIST = int(os.getenv("MAX_PLAYLIST", "100"))
 POT_HOST, POT_PORT = "127.0.0.1", 4416
 
-# Optional YouTube cookies (Netscape format) via env var - defeats IP bot-checks.
-# Set YOUTUBE_COOKIES in the Render dashboard (Environment tab).
+# Optional server-wide YouTube cookies (Netscape format) via env var.
+# Per-request cookies pasted by the user always take precedence.
 COOKIES_FILE = os.path.join(TMP_ROOT, "yss_cookies.txt")
 _cookies_env = os.getenv("YOUTUBE_COOKIES", "")
 if _cookies_env.strip():
@@ -50,7 +56,7 @@ ALLOWED_HOSTS = {
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
-app = FastAPI(title="YT Stream Studio API", version="1.0.0")
+app = FastAPI(title="YT Stream Studio API", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -60,16 +66,26 @@ app.add_middleware(
 )
 
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+_jobs: dict = {}           # token -> job state dict
+_jobs_lock = threading.Lock()
 
 
 # ───────────────────────── helpers ─────────────────────────
 class InfoReq(BaseModel):
     url: str
+    cookies: Optional[str] = None
 
 
 class DownloadReq(BaseModel):
     url: str
     quality: Literal["2160", "1080", "720", "audio"] = "1080"
+    cookies: Optional[str] = None
+
+
+class PrepareReq(BaseModel):
+    url: str
+    quality: Literal["2160", "1080", "720", "audio"] = "1080"
+    cookies: Optional[str] = None
 
 
 def validate_url(raw: str) -> str:
@@ -89,7 +105,59 @@ def is_single_video(url: str) -> bool:
     return "v" in parse_qs(p.query)
 
 
-def base_opts() -> dict:
+def _netscape_from_json(txt: str) -> str:
+    """Convert pasted JSON cookies (extension export) into Netscape format."""
+    data = json.loads(txt)
+    if isinstance(data, dict):
+        data = data.get("cookies") or [data]
+    lines = ["# Netscape HTTP Cookie File", "# Converted from pasted JSON"]
+    for c in data:
+        name = c.get("name")
+        if not name:
+            continue
+        dom = c.get("domain") or ".youtube.com"
+        if not dom.startswith("."):
+            dom = "." + dom.lstrip(".")
+        flag = "TRUE" if dom.startswith(".") else "FALSE"
+        path = c.get("path") or "/"
+        secure = "TRUE" if c.get("secure", True) else "FALSE"
+        exp = int(c.get("expirationDate") or c.get("expiry") or 2147483647)
+        lines.append("\t".join([dom, flag, path, secure, str(exp), name, c.get("value", "")]))
+    return "\n".join(lines)
+
+
+def session_cookie_file(cookies: Optional[str]) -> Optional[str]:
+    """Write pasted cookies (Netscape or JSON) to a temp file for this request."""
+    txt = (cookies or "").strip()
+    if not txt:
+        return None
+    if txt[0] in "[{":
+        try:
+            txt = _netscape_from_json(txt)
+        except Exception:  # noqa: BLE001
+            raise HTTPException(400, "Cookies look like JSON but could not be parsed — "
+                                     "paste the cookies.txt (Netscape) export instead.")
+    if "# Netscape" not in txt and "\t" not in txt:
+        raise HTTPException(400, "Cookies format not recognised — paste the cookies.txt "
+                                 "(Netscape) export, one tab-separated line per cookie.")
+    path = os.path.join(TMP_ROOT, f"ck_{uuid.uuid4().hex}.txt")
+    try:
+        with open(path, "w") as f:
+            f.write(txt + "\n")
+    except OSError as e:
+        raise HTTPException(500, f"Could not store cookies: {e}")
+    return path
+
+
+def drop_cookie_file(path: Optional[str]) -> None:
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def base_opts(cookie_path: Optional[str] = None) -> dict:
     """Options with optional cookies. PO tokens are produced automatically by the
     bgutil-ytdlp-pot-provider plugin (HTTP server on 127.0.0.1:4416).
 
@@ -97,11 +165,12 @@ def base_opts() -> dict:
     when the client policy marks them required, and web/mweb/tv default to
     required=False - so requests go out tokenless and YouTube bot-checks
     datacenter IPs (LOGIN_REQUIRED)."""
+    ck = cookie_path or (COOKIES_FILE if os.path.exists(COOKIES_FILE) else None)
     return {
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "cookiefile": COOKIES_FILE if os.path.exists(COOKIES_FILE) else None,
+        "cookiefile": ck,
         "socket_timeout": 30,
         "retries": 5,
         "fragment_retries": 5,
@@ -124,14 +193,14 @@ def clean_error(e: Exception) -> str:
     msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[\w-]*:\s*)?", "", msg)
     low = msg.lower()
     if "not a bot" in low or "sign in to confirm" in low:
-        return ("YouTube blocked this server's IP (bot check). Try again in a minute, "
-                "or restart the Space to get a fresh IP.")
+        return ("YouTube blocked this server's IP (bot check). Paste your cookies in the "
+                "Cookies box and try again in a minute.")
     if "private video" in low:
         return "This video is private."
     if "unavailable" in low or "not available" in low:
         return "This video is unavailable (removed or region-locked)."
     if "age" in low and "restrict" in low:
-        return "Age-restricted videos can't be fetched without an account."
+        return "Age-restricted video — paste your cookies in the Cookies box and retry."
     return msg[:300]
 
 
@@ -168,6 +237,11 @@ def sweep_stale(max_age: int = 1800) -> None:
                 shutil.rmtree(d, ignore_errors=True)
         except OSError:
             pass
+    with _jobs_lock:
+        for tk, j in list(_jobs.items()):
+            if now - j.get("ts", now) > 3600 and j.get("job_state") in ("error", "skipped", "ready"):
+                shutil.rmtree(j.get("dir") or "", ignore_errors=True)
+                _jobs.pop(tk, None)
 
 
 # ───────────────────────── routes ─────────────────────────
@@ -199,7 +273,7 @@ class _Cap:
 
 @app.get("/api/dbg")
 def dbg():
-    """TEMP diagnostics: probe several player_client configs in parallel."""
+    """Diagnostics: probe several player_client configs in parallel."""
     import importlib.metadata
     from concurrent.futures import ThreadPoolExecutor
 
@@ -251,8 +325,9 @@ def dbg():
 @app.post("/api/info")
 def info(req: InfoReq):
     url = validate_url(req.url)
+    ck_path = session_cookie_file(req.cookies)
     single = is_single_video(url)
-    opts = base_opts() | {"skip_download": True, "noplaylist": single}
+    opts = base_opts(ck_path) | {"skip_download": True, "noplaylist": single}
     if not single:
         opts["extract_flat"] = "in_playlist"
     try:
@@ -260,9 +335,13 @@ def info(req: InfoReq):
             data = ydl.extract_info(url, download=False)
     except DownloadError as e:
         raise HTTPException(502, clean_error(e))
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001
         log.exception("info failed")
         raise HTTPException(500, clean_error(e))
+    finally:
+        drop_cookie_file(ck_path)
 
     if not data:
         raise HTTPException(404, "Nothing found at that link.")
@@ -270,7 +349,7 @@ def info(req: InfoReq):
     # Playlist
     if data.get("_type") == "playlist" or data.get("entries") is not None:
         entries = []
-        for en in (data.get("entries") or [])[:50]:
+        for en in (data.get("entries") or [])[:MAX_PLAYLIST]:
             if not en or not en.get("id"):
                 continue
             entries.append({
@@ -318,19 +397,159 @@ def info(req: InfoReq):
     }
 
 
+# ───────────────── background job machinery ─────────────────
+def _run_job(token: str, url: str, quality: str, ck_path: Optional[str]) -> None:
+    st = _jobs[token]
+    workdir = tempfile.mkdtemp(prefix="ytss_", dir=TMP_ROOT)
+    st["dir"] = workdir
+    try:
+        def hook(d):
+            if d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                got = d.get("downloaded_bytes") or 0
+                st["job_state"] = "downloading"
+                st["pct"] = round(got / total * 100, 1) if total else None
+                st["speed"] = d.get("speed")
+                st["eta"] = d.get("eta")
+            elif d.get("status") == "finished":
+                st["job_state"] = "merging"
+
+        def pp_hook(d):
+            if d.get("status") == "started":
+                st["job_state"] = "merging"
+
+        opts = base_opts(ck_path) | {
+            "noplaylist": True,
+            "format": format_selector(quality),
+            "outtmpl": os.path.join(workdir, "%(id)s.%(ext)s"),
+            "paths": {"home": workdir, "temp": workdir},
+            "match_filter": match_filter_func(f"!is_live & duration<={MAX_DURATION}"),
+            "progress_hooks": [hook],
+            "postprocessor_hooks": [pp_hook],
+        }
+        if quality == "audio":
+            st["ext"], st["mime"] = "mp3", "audio/mpeg"
+            opts["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }]
+        else:
+            st["ext"], st["mime"] = "mp4", "video/mp4"
+            opts["merge_output_format"] = "mp4"
+
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            data = ydl.extract_info(url, download=True)
+
+        files = [p for p in glob.glob(os.path.join(workdir, f"*.{st['ext']}")) if os.path.isfile(p)]
+        if not files:
+            st["job_state"] = "skipped"
+            st["error"] = f"Skipped (live stream or longer than {MAX_DURATION // 3600}h limit)."
+            return
+        st["file"] = max(files, key=os.path.getsize)
+        st["size"] = os.path.getsize(st["file"])
+        st["title"] = (data or {}).get("title") or "video"
+        st["job_state"] = "ready"
+        st["pct"] = 100.0
+    except Exception as e:  # noqa: BLE001
+        log.exception("job %s failed", token)
+        st["job_state"] = "error"
+        st["error"] = clean_error(e)
+        shutil.rmtree(workdir, ignore_errors=True)
+    finally:
+        _slots.release()
+        drop_cookie_file(ck_path)
+
+
+@app.post("/api/prepare")
+def prepare(req: PrepareReq):
+    url = validate_url(req.url)
+    if not _slots.acquire(blocking=False):
+        raise HTTPException(429, "Server is busy — one file at a time on this plan. Try again shortly.")
+    sweep_stale()
+    ck_path = None
+    try:
+        ck_path = session_cookie_file(req.cookies)
+    except HTTPException:
+        _slots.release()
+        raise
+    token = uuid.uuid4().hex
+    with _jobs_lock:
+        _jobs[token] = {"job_state": "queued", "pct": None, "ts": time.time()}
+    try:
+        threading.Thread(target=_run_job, args=(token, url, req.quality, ck_path), daemon=True).start()
+    except Exception:  # noqa: BLE001
+        with _jobs_lock:
+            _jobs.pop(token, None)
+        _slots.release()
+        drop_cookie_file(ck_path)
+        raise HTTPException(500, "Could not start the job — try again.")
+    return {"token": token}
+
+
+@app.get("/api/prepare/{token}")
+def job_status(token: str):
+    st = _jobs.get(token)
+    if not st:
+        raise HTTPException(404, "Unknown or expired job token.")
+    return {
+        "state": st.get("job_state"),
+        "pct": st.get("pct"),
+        "speed": st.get("speed"),
+        "eta": st.get("eta"),
+        "title": st.get("title"),
+        "size": st.get("size"),
+        "error": st.get("error"),
+    }
+
+
+@app.get("/api/file/{token}")
+def job_file(token: str):
+    st = _jobs.get(token)
+    if not st:
+        raise HTTPException(404, "Unknown or expired job token.")
+    if st.get("job_state") == "skipped":
+        raise HTTPException(422, st.get("error") or "Video skipped.")
+    if st.get("job_state") != "ready" or not st.get("file") or not os.path.exists(st["file"]):
+        raise HTTPException(409, "File not ready yet.")
+
+    path = st["file"]
+    ext = st.get("ext", "mp4")
+    mime = st.get("mime", "video/mp4")
+    title = st.get("title", "video")
+    workdir = st.get("dir") or ""
+
+    def cleanup():
+        shutil.rmtree(workdir, ignore_errors=True)
+        with _jobs_lock:
+            _jobs.pop(token, None)
+
+    return FileResponse(
+        path,
+        media_type=mime,
+        filename=safe_name(title, ext),
+        background=BackgroundTask(cleanup),
+    )
+
+
 @app.post("/api/download")
 def download(req: DownloadReq):
+    """Legacy blocking download — kept for compatibility; the web app uses
+    /api/prepare + /api/file so browser and proxy never time out."""
     url = validate_url(req.url)
     if not _slots.acquire(blocking=False):
         raise HTTPException(429, "Server is busy with other downloads — try again in a moment.")
     sweep_stale()
     workdir = tempfile.mkdtemp(prefix="ytss_", dir=TMP_ROOT)
+    ck_path = None
 
     def cleanup():
         shutil.rmtree(workdir, ignore_errors=True)
+        drop_cookie_file(ck_path)
 
     try:
-        opts = base_opts() | {
+        ck_path = session_cookie_file(req.cookies)
+        opts = base_opts(ck_path) | {
             "noplaylist": True,
             "format": format_selector(req.quality),
             "outtmpl": os.path.join(workdir, "%(id)s.%(ext)s"),
