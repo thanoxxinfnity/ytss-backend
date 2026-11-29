@@ -4,12 +4,13 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     TMP_ROOT=/tmp
 
-# ffmpeg (merge/mp3), node (bgutil PO-token server + yt-dlp JS challenge solver), git (clone provider)
+# ffmpeg (merge/mp3), git (clone provider) + Node 22 (yt-dlp JS challenge solver + bgutil PO-token server)
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg git curl ca-certificates gnupg \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/node.tgz https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.gz \
+    && tar -xzf /tmp/node.tgz -C /usr/local --strip-components=1 \
+    && rm /tmp/node.tgz && node --version && npm --version
 
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install -r /tmp/requirements.txt
