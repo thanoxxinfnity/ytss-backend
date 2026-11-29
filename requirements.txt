@@ -2,4 +2,5 @@ fastapi
 uvicorn[standard]
 pydantic
 yt-dlp[default]
+yt-dlp-ejs>=0.8.0
 bgutil-ytdlp-pot-provider
