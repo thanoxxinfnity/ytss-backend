@@ -275,11 +275,19 @@ class _Cap:
 
 
 @app.get("/api/dbg")
-def dbg(clients: Optional[str] = None):
-    """Diagnostics: probe player_client configs in parallel (?clients=tv_simply,ios)."""
+def dbg(clients: Optional[str] = None, pot: Optional[str] = None, ck: Optional[str] = None):
+    """Diagnostics: probe player_client configs in parallel.
+
+    Query params:
+      clients=tv_simply,ios     client sets ("+" combines clients in one set)
+      pot=0                     run WITHOUT fetching PO tokens (default: always fetch)
+      ck=0                      run WITHOUT the server cookies file
+    """
     import importlib.metadata
     from concurrent.futures import ThreadPoolExecutor
 
+    pot_on = pot != "0"
+    ck_on = ck != "0"
     url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
     out = {
         "yt_dlp": yt_dlp.version.__version__,
@@ -287,6 +295,8 @@ def dbg(clients: Optional[str] = None):
         "pot_plugin": None,
         "pot_provider_up": pot_provider_up(),
         "bgutil_ping": None,
+        "pot_mode": "always" if pot_on else "off",
+        "cookies_mode": "on" if ck_on and os.path.exists(COOKIES_FILE) else "off",
         "configs": {},
     }
     try:
@@ -307,11 +317,17 @@ def dbg(clients: Optional[str] = None):
 
     def probe(clients):
         cap = _Cap()
-        opts = base_opts() | {"skip_download": True, "noplaylist": True, "logger": cap,
-                              "verbose": True, "socket_timeout": 15}
-        ea = dict(((base_opts().get("extractor_args") or {}).get("youtube")) or {})
-        ea["player_client"] = clients
-        opts["extractor_args"] = {"youtube": ea}
+        ea = {"player_client": clients}
+        if pot_on:
+            ea["fetch_pot"] = ["always"]
+        opts = {
+            "quiet": True, "no_warnings": True, "noplaylist": True,
+            "skip_download": True, "logger": cap, "verbose": True,
+            "socket_timeout": 15, "retries": 2, "js_runtimes": {"node": {}},
+            "extractor_args": {"youtube": ea},
+        }
+        if ck_on and os.path.exists(COOKIES_FILE):
+            opts["cookiefile"] = COOKIES_FILE
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 data = ydl.extract_info(url, download=False)
