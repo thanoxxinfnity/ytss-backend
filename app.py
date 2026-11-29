@@ -195,6 +195,9 @@ def clean_error(e: Exception) -> str:
     if "not a bot" in low or "sign in to confirm" in low:
         return ("YouTube blocked this server's IP (bot check). Paste your cookies in the "
                 "Cookies box and try again in a minute.")
+    if "failed to extract any player response" in low or "unable to download api page" in low:
+        return ("YouTube refused the server's request. Paste your cookies in the Cookies box "
+                "and try again — that usually clears it.")
     if "private video" in low:
         return "This video is private."
     if "unavailable" in low or "not available" in low:
@@ -272,8 +275,8 @@ class _Cap:
 
 
 @app.get("/api/dbg")
-def dbg():
-    """Diagnostics: probe several player_client configs in parallel."""
+def dbg(clients: Optional[str] = None):
+    """Diagnostics: probe player_client configs in parallel (?clients=tv_simply,ios)."""
     import importlib.metadata
     from concurrent.futures import ThreadPoolExecutor
 
@@ -297,7 +300,10 @@ def dbg():
     except Exception as e:  # noqa: BLE001
         out["bgutil_ping"] = {"error": str(e)[:150]}
 
-    configs = [["tv", "web_safari", "web"], ["mweb", "web"]]
+    if clients:
+        configs = [c.strip().split("+") for c in clients.split(",") if c.strip()]
+    else:
+        configs = [["tv_simply"], ["web_embedded"], ["ios"], ["android"], ["tv"]]
 
     def probe(clients):
         cap = _Cap()
