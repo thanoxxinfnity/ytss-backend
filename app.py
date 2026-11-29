@@ -184,14 +184,21 @@ def dbg():
         "node_in_path": shutil.which("node"),
         "pot_plugin": None,
         "pot_provider_up": pot_provider_up(),
+        "bgutil_ping": None,
         "configs": {},
     }
     try:
         out["pot_plugin"] = importlib.metadata.version("bgutil-ytdlp-pot-provider")
     except Exception:  # noqa: BLE001
         pass
+    try:
+        import requests as _rq
+        pr = _rq.get("http://127.0.0.1:4416/ping", timeout=5)
+        out["bgutil_ping"] = {"status": pr.status_code, "body": pr.text[:200]}
+    except Exception as e:  # noqa: BLE001
+        out["bgutil_ping"] = {"error": str(e)[:150]}
 
-    configs = [["default"], ["tv", "web_safari", "web"], ["mweb", "web"], ["ios"], ["tv_embedded"]]
+    configs = [["tv", "web_safari", "web"], ["mweb", "web"]]
 
     def probe(clients):
         cap = _Cap()
@@ -201,9 +208,12 @@ def dbg():
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 data = ydl.extract_info(url, download=False)
-            return {"ok": True, "title": (data or {}).get("title"), "tail": cap.lines[-15:]}
+            pot_lines = [ln for ln in cap.lines if "pot" in ln.lower() or "token" in ln.lower()]
+            return {"ok": True, "title": (data or {}).get("title"), "pot_lines": pot_lines[-20:]}
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": clean_error(e), "tail": cap.lines[-20:]}
+            pot_lines = [ln for ln in cap.lines if "pot" in ln.lower() or "token" in ln.lower()]
+            return {"ok": False, "error": clean_error(e),
+                    "pot_lines": pot_lines[-20:], "tail": cap.lines[-30:]}
 
     with ThreadPoolExecutor(max_workers=len(configs)) as ex:
         for clients, res in zip(configs, ex.map(probe, configs)):
