@@ -33,6 +33,18 @@ MAX_DURATION = int(os.getenv("MAX_DURATION_SECONDS", str(4 * 3600)))
 MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT", "2"))
 POT_HOST, POT_PORT = "127.0.0.1", 4416
 
+# Optional YouTube cookies (Netscape format) via env var - defeats IP bot-checks.
+# Set YOUTUBE_COOKIES in the Render dashboard (Environment tab).
+COOKIES_FILE = os.path.join(TMP_ROOT, "yss_cookies.txt")
+_cookies_env = os.getenv("YOUTUBE_COOKIES", "")
+if _cookies_env.strip():
+    try:
+        with open(COOKIES_FILE, "w") as f:
+            f.write(_cookies_env.replace("\\n", "\n"))
+        log.info("YouTube cookies loaded from YOUTUBE_COOKIES env var")
+    except OSError as e:
+        log.warning("could not write cookies file: %s", e)
+
 ALLOWED_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
 }
@@ -78,7 +90,7 @@ def is_single_video(url: str) -> bool:
 
 
 def base_opts() -> dict:
-    """Cookieless options. PO tokens are produced automatically by the
+    """Options with optional cookies. PO tokens are produced automatically by the
     bgutil-ytdlp-pot-provider plugin (HTTP server on 127.0.0.1:4416).
 
     fetch_pot=always is REQUIRED: without it yt-dlp only fetches PO tokens
@@ -89,7 +101,7 @@ def base_opts() -> dict:
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "cookiefile": None,
+        "cookiefile": COOKIES_FILE if os.path.exists(COOKIES_FILE) else None,
         "socket_timeout": 30,
         "retries": 5,
         "fragment_retries": 5,
@@ -101,6 +113,10 @@ def base_opts() -> dict:
         # yt-dlp needs a JS runtime (node 22 in the image) for JS challenges
         "js_runtimes": {"node": {}},
     }
+
+
+def cookies_active() -> bool:
+    return os.path.exists(COOKIES_FILE)
 
 
 def clean_error(e: Exception) -> str:
@@ -167,6 +183,7 @@ def health():
         "yt_dlp": yt_dlp.version.__version__,
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "pot_provider": pot_provider_up(),
+        "cookies": cookies_active(),
     }
 
 
