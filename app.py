@@ -176,7 +176,10 @@ def base_opts(cookie_path: Optional[str] = None) -> dict:
         "fragment_retries": 5,
         "concurrent_fragment_downloads": 4,
         "extractor_args": {"youtube": {
-            "player_client": ["tv", "web_safari", "mweb", "web"],
+            # tv_samsung (late-2026 default): the only client that still returns
+            # direct stream URLs from datacenter IPs with account cookies.
+            # web/mweb/web_safari get SABR-only responses; tv/ios get bot-checked.
+            "player_client": ["tv_samsung"],
             "fetch_pot": ["always"],
         }},
         # yt-dlp needs a JS runtime (node 22 in the image) for JS challenges
@@ -192,6 +195,9 @@ def clean_error(e: Exception) -> str:
     msg = ANSI.sub("", str(e)).strip().splitlines()[-1] if str(e).strip() else "Unknown error"
     msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[\w-]*:\s*)?", "", msg)
     low = msg.lower()
+    if "not available in your country" in low or "available in" in low and "you might want to use a vpn" in low:
+        return ("This title is locked to certain countries and can't be saved from this "
+                "server's region. Use the studio companion on your own device instead.")
     if "not a bot" in low or "sign in to confirm" in low:
         return ("YouTube blocked this server's IP (bot check). Paste your cookies in the "
                 "Cookies box and try again in a minute.")
@@ -313,7 +319,7 @@ def dbg(clients: Optional[str] = None, pot: Optional[str] = None, ck: Optional[s
     if clients:
         configs = [c.strip().split("+") for c in clients.split(",") if c.strip()]
     else:
-        configs = [["tv_simply"], ["web_embedded"], ["ios"], ["android"], ["tv"]]
+        configs = [["tv_samsung"], ["tv_samsung"], ["mweb"], ["tv"], ["web_safari"]]
 
     def probe(clients):
         cap = _Cap()
