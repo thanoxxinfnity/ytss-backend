@@ -404,10 +404,21 @@ def info(req: InfoReq):
 
 
 # ───────────────── background job machinery ─────────────────
+class _JobCap:
+    """Capture yt-dlp logs for job diagnostics."""
+    def __init__(self):
+        self.lines = []
+    def debug(self, msg): self.lines.append(str(msg)[:220])
+    def info(self, msg): self.lines.append(str(msg)[:220])
+    def warning(self, msg): self.lines.append("W: " + str(msg)[:220])
+    def error(self, msg): self.lines.append("E: " + str(msg)[:220])
+
+
 def _run_job(token: str, url: str, quality: str, ck_path: Optional[str]) -> None:
     st = _jobs[token]
     workdir = tempfile.mkdtemp(prefix="ytss_", dir=TMP_ROOT)
     st["dir"] = workdir
+    cap = _JobCap()
     try:
         def hook(d):
             if d.get("status") == "downloading":
@@ -426,6 +437,7 @@ def _run_job(token: str, url: str, quality: str, ck_path: Optional[str]) -> None
 
         opts = base_opts(ck_path) | {
             "noplaylist": True,
+            "logger": cap,
             "format": format_selector(quality),
             "outtmpl": os.path.join(workdir, "%(id)s.%(ext)s"),
             "paths": {"home": workdir, "temp": workdir},
@@ -461,6 +473,8 @@ def _run_job(token: str, url: str, quality: str, ck_path: Optional[str]) -> None
         log.exception("job %s failed", token)
         st["job_state"] = "error"
         st["error"] = clean_error(e)
+        st["error_raw"] = ANSI.sub("", str(e))[:800]
+        st["log_tail"] = [ln for ln in cap.lines[-40:] if "debug] [youtube]" not in ln or "API" in ln or "geo" in ln.lower()]
         shutil.rmtree(workdir, ignore_errors=True)
     finally:
         _slots.release()
@@ -506,6 +520,8 @@ def job_status(token: str):
         "title": st.get("title"),
         "size": st.get("size"),
         "error": st.get("error"),
+        "error_raw": st.get("error_raw"),
+        "log_tail": st.get("log_tail"),
     }
 
 
